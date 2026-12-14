@@ -438,7 +438,37 @@ impl ComputedKeyframe {
 
         let intermediate_steps =
             IntermediateComputedKeyframe::generate_for_keyframes(animation, context, base_style);
+        Self::generate_for_intermediate_steps(
+            element,
+            intermediate_steps,
+            context,
+            base_style,
+            default_timing_function,
+            default_composition,
+            resolver,
+            animation_values_from_style,
+            animating_properties,
+            number_of_animating_properties,
+        )
+    }
 
+    /// Compute the keyframes of an animation from keyframes whose declarations have been
+    /// gathered per offset, the first of which must be at 0% and the last at 100%.
+    fn generate_for_intermediate_steps<E>(
+        element: E,
+        intermediate_steps: Vec<IntermediateComputedKeyframe>,
+        context: &SharedStyleContext,
+        base_style: &Arc<ComputedValues>,
+        default_timing_function: TimingFunction,
+        default_composition: AnimationComposition,
+        resolver: &mut StyleResolverForElement<E>,
+        animation_values_from_style: Vec<AnimationValue>,
+        animating_properties: PropertyDeclarationIdSet,
+        number_of_animating_properties: usize,
+    ) -> Box<[Self]>
+    where
+        E: TElement,
+    {
         // Used while iterating over the keyframes to, for each property, remember the most recent and
         // next keyframe that declares the property. That avoids a quadratic number of traversals per
         // property.
@@ -800,6 +830,45 @@ impl ProgressTimelineState {
     }
 }
 
+/// A keyframe of an animation that was created by script.
+///
+/// <https://drafts.csswg.org/web-animations-1/#keyframe>
+#[derive(Clone, Debug, MallocSizeOf)]
+pub struct ScriptKeyframe {
+    /// The computed offset of this keyframe, between 0 and 1.
+    pub offset: f64,
+    /// The property values of this keyframe.
+    pub declarations: PropertyDeclarationBlock,
+    /// The easing between this keyframe and the next one.
+    pub timing_function: TimingFunction,
+    /// The composite operation of this keyframe, if it is not the one of the effect.
+    pub composition: Option<AnimationComposition>,
+}
+
+/// An animation that was created by script on a progress timeline, whose keyframes are
+/// computed against the style of its target during the next restyle of that target.
+///
+/// <https://drafts.csswg.org/web-animations-1/#keyframe-effects>
+#[derive(Clone, Debug, MallocSizeOf)]
+pub struct PendingScriptAnimation {
+    /// An identifier that script uses to find the resulting [`Animation`].
+    pub id: u64,
+    /// The keyframes of the animation, sorted by their offset.
+    pub keyframes: Vec<ScriptKeyframe>,
+    /// The fill mode of the animation effect.
+    pub fill_mode: AnimationFillMode,
+    /// The playback direction of the animation effect.
+    pub direction: AnimationDirection,
+    /// The iteration count of the animation effect.
+    pub iteration_count: f64,
+    /// The iteration duration of the animation effect in seconds, or `None` for `auto`.
+    pub duration: Option<f64>,
+    /// The start delay of the animation effect in seconds.
+    pub delay: f64,
+    /// The composite operation of the animation effect.
+    pub composition: AnimationComposition,
+}
+
 /// A CSS Animation
 #[derive(Clone, MallocSizeOf)]
 pub struct Animation {
@@ -848,11 +917,20 @@ pub struct Animation {
     /// that timeline. Such an animation takes its progress from the timeline's sample and
     /// ignores the document timeline entirely.
     pub progress_timeline: Option<ProgressTimelineState>,
+
+    /// The identifier of this animation if it was created by script instead of by the
+    /// `animation-name` property, see [`PendingScriptAnimation`]. Such an animation is
+    /// not affected by changes to the animation properties of its target.
+    pub script_animation_id: Option<u64>,
 }
 
 impl Animation {
     /// Whether or not this animation is cancelled by changes from a new style.
     fn is_cancelled_in_new_style(&self, new_style: &Arc<ComputedValues>) -> bool {
+        if self.script_animation_id.is_some() {
+            return false;
+        }
+
         let new_ui = new_style.get_ui();
         let index = new_ui
             .animation_name_iter()
@@ -1504,6 +1582,10 @@ pub struct ElementAnimationSet {
     /// Whether or not this ElementAnimationSet has had animations or transitions
     /// which have been added, removed, or had their state changed.
     pub dirty: bool,
+
+    /// Animations that were created by script and are waiting for the next restyle of
+    /// this element to have their keyframes computed.
+    pub pending_script_animations: Vec<PendingScriptAnimation>,
 }
 
 impl ElementAnimationSet {
@@ -1558,7 +1640,9 @@ impl ElementAnimationSet {
     /// Whether this `ElementAnimationSet` is empty, which means it doesn't
     /// hold any animations in any state.
     pub fn is_empty(&self) -> bool {
-        self.animations.is_empty() && self.transitions.is_empty()
+        self.animations.is_empty()
+            && self.transitions.is_empty()
+            && self.pending_script_animations.is_empty()
     }
 
     /// Whether or not this state needs animation ticks for its transitions
@@ -1589,9 +1673,121 @@ impl ElementAnimationSet {
     /// Whether this `ElementAnimationSet` has any animation that is driven by a scroll or
     /// view progress timeline.
     pub fn has_progress_timeline_animations(&self) -> bool {
-        self.animations.iter().any(|animation| {
-            animation.progress_timeline.is_some() && animation.state != AnimationState::Canceled
-        })
+        !self.pending_script_animations.is_empty()
+            || self.animations.iter().any(|animation| {
+                animation.progress_timeline.is_some() && animation.state != AnimationState::Canceled
+            })
+    }
+
+    /// Compute the keyframes of the animations that script created since the last restyle
+    /// of this element and add them to the animations of this set.
+    pub fn start_pending_script_animations<E>(
+        &mut self,
+        element: E,
+        context: &SharedStyleContext,
+        base_style: &Arc<ComputedValues>,
+        resolver: &mut StyleResolverForElement<E>,
+    ) where
+        E: TElement,
+    {
+        for pending in std::mem::take(&mut self.pending_script_animations) {
+            // Gather the declarations of the keyframes per offset, keeping only the
+            // properties that can be animated.
+            let mut animating_properties = PropertyDeclarationIdSet::default();
+            let mut number_of_animating_properties = 0;
+            let mut intermediate_steps: Vec<IntermediateComputedKeyframe> = Vec::new();
+            for keyframe in pending.keyframes.iter() {
+                let offset = keyframe.offset.clamp(0., 1.);
+                if intermediate_steps
+                    .last()
+                    .is_none_or(|step| step.start_percentage != offset)
+                {
+                    // The first and the last keyframe are always at 0% and 100%. If the
+                    // keyframes of the animation do not start or end there, the missing
+                    // ones take their values from the style of the element.
+                    if intermediate_steps.is_empty() && offset != 0. {
+                        intermediate_steps.push(IntermediateComputedKeyframe::new(0.));
+                    }
+                    intermediate_steps.push(IntermediateComputedKeyframe::new(offset));
+                }
+                let step = intermediate_steps.last_mut().unwrap();
+                step.timing_function = Some(keyframe.timing_function.clone());
+                step.composition = keyframe.composition;
+                for declaration in keyframe.declarations.normal_declaration_iter() {
+                    let PropertyDeclarationId::Longhand(id) = declaration.id() else {
+                        continue;
+                    };
+                    if id == LonghandId::Display || !id.is_animatable() {
+                        continue;
+                    }
+                    let declaration = declaration.to_physical(base_style.writing_mode);
+                    if animating_properties.insert(declaration.id()) {
+                        number_of_animating_properties += 1;
+                    }
+                    step.declarations.push(declaration, Importance::Normal);
+                }
+            }
+            if intermediate_steps.is_empty() {
+                intermediate_steps.push(IntermediateComputedKeyframe::new(0.));
+            }
+            if intermediate_steps.last().unwrap().start_percentage != 1. {
+                intermediate_steps.push(IntermediateComputedKeyframe::new(1.));
+            }
+
+            let animation_values_from_style: Vec<AnimationValue> = animating_properties
+                .iter()
+                .map(|property| {
+                    AnimationValue::from_computed_values(property, &**base_style)
+                        .expect("Unexpected non-animatable property.")
+                })
+                .collect();
+            let computed_steps = ComputedKeyframe::generate_for_intermediate_steps(
+                element,
+                intermediate_steps,
+                context,
+                base_style,
+                TimingFunction::Keyword(crate::values::generics::easing::TimingKeyword::Linear),
+                pending.composition,
+                resolver,
+                animation_values_from_style,
+                animating_properties.clone(),
+                number_of_animating_properties,
+            );
+
+            let initial_direction = match pending.direction {
+                AnimationDirection::Normal | AnimationDirection::Alternate => {
+                    AnimationDirection::Normal
+                },
+                AnimationDirection::Reverse | AnimationDirection::AlternateReverse => {
+                    AnimationDirection::Reverse
+                },
+            };
+            self.animations.push(Animation {
+                name: Atom::from(""),
+                properties_changed: animating_properties,
+                computed_steps,
+                started_at: 0.,
+                duration: 1.,
+                fill_mode: pending.fill_mode,
+                delay: pending.delay,
+                iteration_state: KeyframesIterationState::Finite(0., pending.iteration_count),
+                state: AnimationState::Running,
+                direction: pending.direction,
+                current_direction: initial_direction,
+                number_of_animating_properties,
+                is_new: true,
+                progress_timeline: Some(ProgressTimelineState::new(
+                    AnimationTimeline::auto(),
+                    AnimationRangeStart::normal(),
+                    AnimationRangeEnd::normal(),
+                    pending.duration,
+                    pending.delay,
+                    pending.iteration_count,
+                )),
+                script_animation_id: Some(pending.id),
+            });
+            self.dirty = true;
+        }
     }
 
     /// If this `ElementAnimationSet` has any any active animations.
@@ -1620,8 +1816,13 @@ impl ElementAnimationSet {
         E: TElement,
     {
         for animation in self.animations.iter_mut() {
-            if animation.is_cancelled_in_new_style(new_style) {
+            if animation.state != AnimationState::Canceled
+                && animation.is_cancelled_in_new_style(new_style)
+            {
                 animation.state = AnimationState::Canceled;
+                // The style that is being computed already has the values of this
+                // animation applied to it, so it has to be computed again without them.
+                self.dirty = true;
             }
         }
 
@@ -2259,6 +2460,7 @@ pub fn maybe_start_animations<E>(
             number_of_animating_properties,
             is_new: true,
             progress_timeline,
+            script_animation_id: None,
         };
 
         // If we started with a negative delay, make sure we iterate the animation if
@@ -2271,7 +2473,9 @@ pub fn maybe_start_animations<E>(
 
         // If the animation was already present in the list for the node, just update its state.
         for existing_animation in animation_state.animations.iter_mut() {
-            if existing_animation.state == AnimationState::Canceled {
+            if existing_animation.state == AnimationState::Canceled
+                || existing_animation.script_animation_id.is_some()
+            {
                 continue;
             }
 

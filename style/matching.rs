@@ -704,6 +704,23 @@ trait PrivateMatchMethods: TElement {
             );
         }
 
+        // Animations that script created since the last restyle of this element have their
+        // keyframes computed against the new style.
+        if !animation_set.pending_script_animations.is_empty() {
+            let mut resolver = StyleResolverForElement::new(
+                *self,
+                context,
+                RuleInclusion::All,
+                PseudoElementResolution::IfApplicable,
+            );
+            animation_set.start_pending_script_animations::<Self>(
+                *self,
+                &shared_context,
+                &new_values,
+                &mut resolver,
+            );
+        }
+
         animation_set.update_transitions_for_new_style(
             might_need_transitions_update,
             &shared_context,
