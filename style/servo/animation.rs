@@ -29,7 +29,9 @@ use crate::style_resolver::StyleResolverForElement;
 use crate::stylesheets::keyframes_rule::{KeyframesAnimation, KeyframesStep, KeyframesStepValue};
 use crate::stylesheets::layer_rule::LayerOrder;
 use crate::values::animated::{Animate, Procedure};
-use crate::values::computed::TimingFunction;
+use crate::values::computed::{
+    AnimationRangeEnd, AnimationRangeStart, AnimationTimeline, TimingFunction,
+};
 use crate::values::generics::easing::BeforeFlag;
 use crate::values::specified::TransitionBehavior;
 use debug_unreachable::debug_unreachable;
@@ -553,6 +555,251 @@ impl ComputedKeyframe {
     }
 }
 
+/// The most recent sample of the progress timeline that drives an animation.
+#[derive(Clone, Copy, Debug, MallocSizeOf, PartialEq)]
+pub enum ProgressTimelineSample {
+    /// The timeline has not been sampled since the animation was created. Timelines are
+    /// sampled once per rendering update, so a new animation has no effect until then.
+    Unsampled,
+    /// The timeline is inactive: it has no source, the source is not a scroll container
+    /// or the source has no scrollable overflow in the timeline's axis.
+    ///
+    /// <https://drafts.csswg.org/scroll-animations-1/#scroll-timeline-progress>
+    Inactive,
+    /// The timeline is active.
+    Active {
+        /// The position of the timeline within the animation's attachment range, where
+        /// `0.0` is the start of the range and `1.0` is its end. This is outside of that
+        /// interval when the timeline is before or after the attachment range.
+        progress: f64,
+        /// Whether the timeline is at the very start or the very end of its own range,
+        /// which keeps an effect in its active phase at the boundary of its active
+        /// interval.
+        at_boundary: bool,
+    },
+}
+
+/// The phase of an animation effect.
+///
+/// <https://drafts.csswg.org/web-animations-1/#animation-effect-phases-and-states>
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ProgressTimelinePhase {
+    /// The timeline is inactive or was never sampled.
+    Idle,
+    /// The timeline is before the animation's active interval.
+    Before,
+    /// The timeline is inside the animation's active interval.
+    Active,
+    /// The timeline is after the animation's active interval.
+    After,
+}
+
+/// State of an animation that is driven by a progress timeline (a scroll or view progress
+/// timeline) instead of the document timeline.
+///
+/// <https://drafts.csswg.org/scroll-animations-1/>
+#[derive(Clone, Debug, MallocSizeOf, PartialEq)]
+pub struct ProgressTimelineState {
+    /// The computed `animation-timeline` of this animation, which is never `auto`.
+    pub timeline: AnimationTimeline,
+
+    /// The computed `animation-range-start` of this animation.
+    pub range_start: AnimationRangeStart,
+
+    /// The computed `animation-range-end` of this animation.
+    pub range_end: AnimationRangeEnd,
+
+    /// The start delay of this animation as a fraction of its attachment range.
+    pub start_delay: f64,
+
+    /// The duration of a single iteration as a fraction of the attachment range.
+    pub iteration_duration: f64,
+
+    /// The number of iterations of the animation, which may be infinite.
+    pub iteration_count: f64,
+
+    /// The most recent sample of the timeline. This is written by the embedder of the
+    /// style system once per rendering update.
+    pub sample: ProgressTimelineSample,
+}
+
+impl ProgressTimelineState {
+    /// Convert the time-based timing of an animation into proportions of the attachment
+    /// range of its progress timeline.
+    ///
+    /// <https://drafts.csswg.org/web-animations-2/#normalize-specified-timing>
+    fn new(
+        timeline: AnimationTimeline,
+        range_start: AnimationRangeStart,
+        range_end: AnimationRangeEnd,
+        duration: Option<f64>,
+        delay: f64,
+        iteration_count: f64,
+    ) -> Self {
+        let iteration_count = iteration_count.max(0.);
+        let (start_delay, iteration_duration) = match duration {
+            // > If iteration duration is auto and iterations is not infinite: Set start delay
+            // > and end delay to 0, as it is not possible to mix time and proportions.
+            None if iteration_count.is_finite() && iteration_count > 0. => {
+                (0., 1. / iteration_count)
+            },
+            None => (0., 0.),
+            // > Otherwise: Let total time be equal to end time. Set start delay to be the
+            // > result of evaluating specified start delay / total time * timeline duration.
+            // > Set iteration duration to be the result of evaluating specified iteration
+            // > duration / total time * timeline duration.
+            Some(duration) => {
+                let total_time = delay + duration * iteration_count;
+                if total_time.is_finite() && total_time > 0. && duration > 0. {
+                    (delay / total_time, duration / total_time)
+                } else {
+                    (0., 0.)
+                }
+            },
+        };
+
+        Self {
+            timeline,
+            range_start,
+            range_end,
+            start_delay,
+            iteration_duration,
+            iteration_count,
+            sample: ProgressTimelineSample::Unsampled,
+        }
+    }
+
+    fn active_duration(&self) -> f64 {
+        if self.iteration_duration == 0. || self.iteration_count == 0. {
+            return 0.;
+        }
+        self.iteration_duration * self.iteration_count
+    }
+
+    /// The phase of the animation effect for the current sample of the timeline.
+    ///
+    /// <https://drafts.csswg.org/web-animations-1/#animation-effect-phases-and-states>
+    pub fn phase(&self) -> ProgressTimelinePhase {
+        let ProgressTimelineSample::Active {
+            progress,
+            at_boundary,
+        } = self.sample
+        else {
+            return ProgressTimelinePhase::Idle;
+        };
+
+        let before_active_boundary = self.start_delay;
+        let active_after_boundary = self.start_delay + self.active_duration();
+        if progress < before_active_boundary {
+            ProgressTimelinePhase::Before
+        } else if progress > active_after_boundary
+            || (progress == active_after_boundary && !at_boundary)
+        {
+            ProgressTimelinePhase::After
+        } else {
+            ProgressTimelinePhase::Active
+        }
+    }
+
+    /// Calculate the progress through the current iteration and the direction of that
+    /// iteration, which is always either `normal` or `reverse`. Returns `None` when the
+    /// animation has no effect for the current sample of the timeline.
+    ///
+    /// This follows the stateless definitions of Web Animations, because a progress
+    /// timeline can move backwards as well as forwards.
+    ///
+    /// <https://drafts.csswg.org/web-animations-1/#calculating-the-simple-iteration-progress>
+    fn iteration_progress_and_direction(
+        &self,
+        fill_mode: AnimationFillMode,
+        direction: AnimationDirection,
+    ) -> Option<(f64, AnimationDirection)> {
+        let ProgressTimelineSample::Active { progress, .. } = self.sample else {
+            return None;
+        };
+
+        let active_duration = self.active_duration();
+        let phase = self.phase();
+
+        // <https://drafts.csswg.org/web-animations-1/#calculating-the-active-time>
+        let active_time = match phase {
+            ProgressTimelinePhase::Idle => return None,
+            ProgressTimelinePhase::Before => {
+                if !matches!(
+                    fill_mode,
+                    AnimationFillMode::Backwards | AnimationFillMode::Both
+                ) {
+                    return None;
+                }
+                (progress - self.start_delay).max(0.)
+            },
+            ProgressTimelinePhase::Active => progress - self.start_delay,
+            ProgressTimelinePhase::After => {
+                if !matches!(
+                    fill_mode,
+                    AnimationFillMode::Forwards | AnimationFillMode::Both
+                ) {
+                    return None;
+                }
+                (progress - self.start_delay).min(active_duration).max(0.)
+            },
+        };
+
+        // <https://drafts.csswg.org/web-animations-1/#calculating-the-overall-progress>
+        let overall_progress = if self.iteration_duration == 0. {
+            if phase == ProgressTimelinePhase::Before {
+                0.
+            } else {
+                self.iteration_count
+            }
+        } else {
+            active_time / self.iteration_duration
+        };
+
+        // <https://drafts.csswg.org/web-animations-1/#calculating-the-simple-iteration-progress>
+        let mut simple_iteration_progress = if overall_progress.is_infinite() {
+            0.
+        } else {
+            overall_progress % 1.
+        };
+        if simple_iteration_progress == 0.
+            && matches!(
+                phase,
+                ProgressTimelinePhase::Active | ProgressTimelinePhase::After
+            )
+            && active_time == active_duration
+            && self.iteration_count != 0.
+        {
+            simple_iteration_progress = 1.;
+        }
+
+        // <https://drafts.csswg.org/web-animations-1/#calculating-the-current-iteration>
+        let current_iteration =
+            if phase == ProgressTimelinePhase::After && self.iteration_count.is_infinite() {
+                f64::INFINITY
+            } else if simple_iteration_progress == 1. {
+                overall_progress.floor() - 1.
+            } else {
+                overall_progress.floor()
+            };
+
+        // <https://drafts.csswg.org/web-animations-1/#calculating-the-directed-progress>
+        let iteration_is_even = current_iteration.is_infinite() || current_iteration % 2. == 0.;
+        let current_direction = match direction {
+            AnimationDirection::Normal => AnimationDirection::Normal,
+            AnimationDirection::Reverse => AnimationDirection::Reverse,
+            AnimationDirection::Alternate if iteration_is_even => AnimationDirection::Normal,
+            AnimationDirection::Alternate => AnimationDirection::Reverse,
+            AnimationDirection::AlternateReverse if iteration_is_even => {
+                AnimationDirection::Reverse
+            },
+            AnimationDirection::AlternateReverse => AnimationDirection::Normal,
+        };
+
+        Some((simple_iteration_progress.clamp(0., 1.), current_direction))
+    }
+}
+
 /// A CSS Animation
 #[derive(Clone, MallocSizeOf)]
 pub struct Animation {
@@ -596,6 +843,11 @@ pub struct Animation {
     /// Whether or not this animation is new and or has already been tracked
     /// by the script thread.
     pub is_new: bool,
+
+    /// If this animation is driven by a scroll or view progress timeline, the state of
+    /// that timeline. Such an animation takes its progress from the timeline's sample and
+    /// ignores the document timeline entirely.
+    pub progress_timeline: Option<ProgressTimelineState>,
 }
 
 impl Animation {
@@ -610,7 +862,23 @@ impl Animation {
             None => return true,
         };
 
-        new_ui.animation_duration_mod(index).seconds() == 0.
+        // An animation on a progress timeline has an effect whatever its duration is,
+        // because its timing is converted to proportions of the timeline.
+        new_ui.animation_timeline_mod(index).is_auto()
+            && new_ui.animation_duration_mod(index).seconds() == 0.
+    }
+
+    /// Whether this animation is driven by a scroll or view progress timeline instead of
+    /// the document timeline.
+    pub fn is_driven_by_progress_timeline(&self) -> bool {
+        self.progress_timeline.is_some()
+    }
+
+    /// Whether this animation needs the document timeline to advance in order to make
+    /// progress. An animation that is driven by a progress timeline never does: it only
+    /// changes when its timeline is sampled.
+    fn needs_to_be_ticked(&self) -> bool {
+        self.progress_timeline.is_none() && self.state.needs_to_be_ticked()
     }
 
     /// Given the current time, advances this animation to the next iteration,
@@ -737,6 +1005,18 @@ impl Animation {
             self, other
         );
 
+        // An animation that is driven by a progress timeline has no time-based state to
+        // carry over. The last sample of the timeline is kept, so that the animation keeps
+        // its current effect until the timeline is sampled again.
+        if self.progress_timeline.is_some() || other.progress_timeline.is_some() {
+            let old_sample = self.progress_timeline.as_ref().map(|state| state.sample);
+            *self = other.clone();
+            if let (Some(old_sample), Some(state)) = (old_sample, self.progress_timeline.as_mut()) {
+                state.sample = old_sample;
+            }
+            return;
+        }
+
         // NB: We shall not touch the started_at field, since we don't want to
         // restart the animation.
         let old_started_at = self.started_at;
@@ -843,6 +1123,22 @@ impl Animation {
             return;
         }
 
+        if let Some(progress_timeline) = &self.progress_timeline {
+            if self.state == AnimationState::Canceled {
+                return;
+            }
+            if let Some((iteration_progress, direction)) =
+                progress_timeline.iteration_progress_and_direction(self.fill_mode, self.direction)
+            {
+                self.get_property_declaration_at_iteration_progress(
+                    iteration_progress,
+                    direction,
+                    map,
+                );
+            }
+            return;
+        }
+
         // Raw progress ratio of the animation: can be negative (before start) or
         // >1.0 (after end or during multiple iterations).
         let progress = match self.state {
@@ -866,17 +1162,6 @@ impl Animation {
             return;
         }
 
-        // If we only need to take into account one keyframe, then exit early
-        // in order to avoid doing more work.
-        let mut add_declarations_to_map = |keyframe: &ComputedKeyframe| {
-            for value_or_reference in keyframe.values.iter() {
-                let AnimationValueOrReference::AnimationValue(value) = value_or_reference else {
-                    unreachable!("First or last keyframes define all properties");
-                };
-                map.insert(value.id().to_owned(), value.clone());
-            }
-        };
-
         // Handle negative progress (before animation start) with backwards/both fill mode
         if progress < 0.0 {
             if let Some(keyframe) = match self.current_direction {
@@ -884,17 +1169,52 @@ impl Animation {
                 AnimationDirection::Reverse => self.computed_steps.last(),
                 _ => unreachable!("Current animation direction can only be `normal` or `reverse`."),
             } {
-                add_declarations_to_map(keyframe);
+                Self::add_keyframe_declarations_to_map(keyframe, map);
             }
             return;
         }
 
         // Progress clamped to the current iteration [0.0, 1.0].
         let total_progress = progress.min(self.current_iteration_end_progress()).max(0.0);
+        self.get_property_declaration_at_iteration_progress(
+            total_progress,
+            self.current_direction,
+            map,
+        );
+    }
+
+    /// Add all of the values of the first or the last keyframe to an `AnimationValueMap`.
+    fn add_keyframe_declarations_to_map(keyframe: &ComputedKeyframe, map: &mut AnimationValueMap) {
+        for value_or_reference in keyframe.values.iter() {
+            let AnimationValueOrReference::AnimationValue(value) = value_or_reference else {
+                unreachable!("First or last keyframes define all properties");
+            };
+            map.insert(value.id().to_owned(), value.clone());
+        }
+    }
+
+    /// Fill in an `AnimationValueMap` with values calculated from this animation at the
+    /// given progress through a single iteration (between 0 and 1) that is playing in the
+    /// given direction, which must be either `normal` or `reverse`.
+    fn get_property_declaration_at_iteration_progress(
+        &self,
+        total_progress: f64,
+        current_direction: AnimationDirection,
+        map: &mut AnimationValueMap,
+    ) {
+        if self.computed_steps.is_empty() {
+            // Nothing to do.
+            return;
+        }
+
+        // If we only need to take into account one keyframe, then exit early
+        // in order to avoid doing more work.
+        let mut add_declarations_to_map =
+            |keyframe: &ComputedKeyframe| Self::add_keyframe_declarations_to_map(keyframe, map);
 
         // At 1.0 there is nothing left to interpolate. Return end keyframe.
         if total_progress == 1.0 {
-            let keyframe = match self.current_direction {
+            let keyframe = match current_direction {
                 AnimationDirection::Normal => self.computed_steps.last().unwrap(),
                 AnimationDirection::Reverse => self.computed_steps.first().unwrap(),
                 _ => unreachable!("Current animation direction can only be `normal` or `reverse`."),
@@ -907,7 +1227,7 @@ impl Animation {
         let next_keyframe_index;
         let prev_keyframe_index;
         let num_steps = self.computed_steps.len();
-        match self.current_direction {
+        match current_direction {
             AnimationDirection::Normal => {
                 next_keyframe_index = self
                     .computed_steps
@@ -962,7 +1282,7 @@ impl Animation {
         }
 
         // Interpolate a new value for each animating property
-        let reversed = self.current_direction != AnimationDirection::Normal;
+        let reversed = current_direction != AnimationDirection::Normal;
         for property_index in 0..self.number_of_animating_properties {
             let Some(previous_keyframe) = self.next_relevant_keyframe_for_property_in_direction(
                 property_index,
@@ -989,7 +1309,7 @@ impl Animation {
             let percentage_between_keyframes =
                 (next_keyframe.start_percentage - previous_keyframe.start_percentage).abs();
             let duration_between_keyframes = percentage_between_keyframes * self.duration;
-            let direction_aware_prev_keyframe_start_percentage = match self.current_direction {
+            let direction_aware_prev_keyframe_start_percentage = match current_direction {
                 AnimationDirection::Normal => previous_keyframe.start_percentage,
                 AnimationDirection::Reverse => 1. - previous_keyframe.start_percentage,
                 _ => unreachable!(),
@@ -1246,7 +1566,7 @@ impl ElementAnimationSet {
     pub fn needs_animation_ticks(&self) -> bool {
         self.animations
             .iter()
-            .any(|animation| animation.state.needs_to_be_ticked())
+            .any(|animation| animation.needs_to_be_ticked())
             || self
                 .transitions
                 .iter()
@@ -1257,13 +1577,21 @@ impl ElementAnimationSet {
     pub fn running_animation_and_transition_count(&self) -> usize {
         self.animations
             .iter()
-            .filter(|animation| animation.state.needs_to_be_ticked())
+            .filter(|animation| animation.needs_to_be_ticked())
             .count()
             + self
                 .transitions
                 .iter()
                 .filter(|transition| transition.state.needs_to_be_ticked())
                 .count()
+    }
+
+    /// Whether this `ElementAnimationSet` has any animation that is driven by a scroll or
+    /// view progress timeline.
+    pub fn has_progress_timeline_animations(&self) -> bool {
+        self.animations.iter().any(|animation| {
+            animation.progress_timeline.is_some() && animation.state != AnimationState::Canceled
+        })
     }
 
     /// If this `ElementAnimationSet` has any any active animations.
@@ -1816,15 +2144,17 @@ pub fn maybe_start_animations<E>(
     E: TElement,
 {
     let style = new_style.get_ui();
-    for (i, name) in style.animation_name_iter().enumerate() {
+    'animations: for (i, name) in style.animation_name_iter().enumerate() {
         let name = match name.as_atom() {
             Some(atom) => atom,
             None => continue,
         };
 
         debug!("maybe_start_animations: name={}", name);
-        let duration = style.animation_duration_mod(i).seconds() as f64;
-        if duration == 0. {
+        let timeline = style.animation_timeline_mod(i);
+        let specified_duration = style.animation_duration_mod(i);
+        let duration = specified_duration.seconds() as f64;
+        if duration == 0. && timeline.is_auto() {
             continue;
         }
 
@@ -1857,11 +2187,35 @@ pub fn maybe_start_animations<E>(
             },
         };
 
+        // An animation whose timeline is a scroll or view progress timeline takes its
+        // progress from that timeline, so its timing is converted to proportions of the
+        // timeline's range and the document timeline plays no part.
+        let progress_timeline = if timeline.is_auto() {
+            None
+        } else {
+            Some(ProgressTimelineState::new(
+                timeline,
+                style.animation_range_start_mod(i),
+                style.animation_range_end_mod(i),
+                (!specified_duration.is_auto()).then_some(duration),
+                delay,
+                iteration_count.0 as f64,
+            ))
+        };
+        let is_driven_by_progress_timeline = progress_timeline.is_some();
+
         let now = context.current_time_for_animations;
-        let started_at = now + delay;
+        let (started_at, duration) = if is_driven_by_progress_timeline {
+            (0., 1.)
+        } else {
+            (now + delay, duration)
+        };
         let starting_progress = (now - started_at) / duration;
         let state = match style.animation_play_state_mod(i) {
             AnimationPlayState::Paused => AnimationState::Paused(starting_progress),
+            AnimationPlayState::Running if is_driven_by_progress_timeline => {
+                AnimationState::Running
+            },
             AnimationPlayState::Running => AnimationState::Pending,
         };
 
@@ -1904,11 +2258,14 @@ pub fn maybe_start_animations<E>(
             current_direction: initial_direction,
             number_of_animating_properties,
             is_new: true,
+            progress_timeline,
         };
 
         // If we started with a negative delay, make sure we iterate the animation if
         // the delay moves us past the first iteration.
-        new_animation.iterate_by(starting_progress);
+        if !is_driven_by_progress_timeline {
+            new_animation.iterate_by(starting_progress);
+        }
 
         animation_state.dirty = true;
 
@@ -1921,7 +2278,9 @@ pub fn maybe_start_animations<E>(
             if new_animation.name == existing_animation.name {
                 existing_animation
                     .update_from_other(&new_animation, context.current_time_for_animations);
-                return;
+                // Carry on with the other animations in the list: every one of them may
+                // need to be started or updated.
+                continue 'animations;
             }
         }
 
