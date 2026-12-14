@@ -142,9 +142,11 @@ impl ContainerAttributeDependencyKind {
 /// A container condition and filter, combined.
 #[derive(Debug, ToShmem, ToCss)]
 pub struct ContainerCondition {
+    /// Optional container name filter.
     #[css(skip_if = "ContainerName::is_none")]
-    name: ContainerName,
-    condition: Option<QueryCondition>,
+    pub name: ContainerName,
+    /// Optional container query condition.
+    pub condition: Option<QueryCondition>,
     #[css(skip)]
     flags: FeatureFlags,
     #[css(skip)]
