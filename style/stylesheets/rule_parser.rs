@@ -295,7 +295,7 @@ impl AtRuleType {
             "namespace" => Self::Namespace,
             "layer" => Self::Layer,
             "scope" if crate::pref!("layout.css.at-scope.enabled") => Self::Scope,
-            "starting-style" if crate::pref!("layout.css.starting-style-at-rules.enabled") => Self::StartingStyle,
+            "starting-style" => Self::StartingStyle,
             "appearance-base" if context.chrome_rules_enabled() => Self::AppearanceBase,
             "position-try" if crate::pref!("layout.css.anchor-positioning.enabled", gecko = true) => Self::PositionTry,
             "view-transition" if crate::pref!("dom.viewTransitions.cross-document.enabled") => Self::ViewTransition,
