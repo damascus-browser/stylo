@@ -423,19 +423,20 @@ impl Device {
     }
 
     pub(crate) fn is_dark_color_scheme(&self, color_scheme_flags: ColorSchemeFlags) -> bool {
-        // Inspired by
-        // https://searchfox.org/firefox-main/rev/0a7f146ccac85b8f413264042dcd764028d419ec/widget/nsXPLookAndFeel.cpp#1296
+        // Per CSS Color Adjustment Level 1 §2.2 ("Used Color Scheme"):
+        // A page with `color-scheme: normal` (neither `light` nor `dark` declared) has NOT opted
+        // into dark mode and must resolve system colors (`Canvas`, `CanvasText`, etc.) as light,
+        // preventing light-grey text on an unstyled white canvas in Dark Mode.
         let supports_dark_mode = color_scheme_flags.contains(ColorSchemeFlags::DARK);
         let supports_light_mode = color_scheme_flags.contains(ColorSchemeFlags::LIGHT);
 
-        // If only one is supported, then use dark mode if it was the supported one.
-        if supports_dark_mode != supports_light_mode {
-            return supports_dark_mode;
+        if !supports_dark_mode {
+            return false;
         }
-
-        // If either both or none are supported, then use the preferred color scheme
-        // to determine whether the user wants dark mode.
-        return self.color_scheme() == PrefersColorScheme::Dark;
+        if !supports_light_mode {
+            return true;
+        }
+        self.color_scheme() == PrefersColorScheme::Dark
     }
 
     pub(crate) fn system_color(
