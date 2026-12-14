@@ -2027,7 +2027,7 @@ impl Inset {
         }
         match input.try_parse(|i| i.expect_ident_matching("auto")) {
             Ok(_) => return Ok(Self::Auto),
-            Err(e) if !crate::pref!("layout.css.anchor-positioning.enabled", gecko = true) => {
+            Err(e) if !crate::pref!("layout.css.anchor-positioning.enabled") => {
                 return Err(e.into());
             },
             Err(_) => (),
@@ -2053,7 +2053,7 @@ impl Inset {
         allow_quirks: AllowQuirks,
     ) -> Result<Self, ParseError> {
         debug_assert!(
-            crate::pref!("layout.css.anchor-positioning.enabled", gecko = true),
+            crate::pref!("layout.css.anchor-positioning.enabled"),
             "How are we parsing with pref off?"
         );
         if let Ok(inner) = input.try_parse(|i| AnchorFunction::parse(context, i)) {
@@ -2081,7 +2081,7 @@ pub type AnchorFunction = GenericAnchorFunction<specified::Percentage, Inset>;
 
 impl Parse for AnchorFunction {
     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
-        if !crate::pref!("layout.css.anchor-positioning.enabled", gecko = true) {
+        if !crate::pref!("layout.css.anchor-positioning.enabled") {
             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
         }
         input.expect_function_matching("anchor")?;

@@ -649,7 +649,7 @@ fn parse_self_position(
         "right" if axis == AxisDirection::Inline => AlignFlags::RIGHT,
         "anchor-center"
             if matches!(allow_anchor_center, AllowAnchorCenter::Yes)
-                && crate::pref!("layout.css.anchor-positioning.enabled", gecko = true) =>
+                && crate::pref!("layout.css.anchor-positioning.enabled") =>
         {
             AlignFlags::ANCHOR_CENTER
         },
@@ -667,7 +667,7 @@ fn list_self_position_keywords(f: KeywordsCollectFn, axis: AxisDirection) {
         "self-end",
     ]);
 
-    if crate::pref!("layout.css.anchor-positioning.enabled", gecko = true) {
+    if crate::pref!("layout.css.anchor-positioning.enabled") {
         f(&["anchor-center"]);
     }
 

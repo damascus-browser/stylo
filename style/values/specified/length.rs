@@ -1885,7 +1885,7 @@ impl Size {
         parse_fit_content_function!(Size, input, context, allow_quirks);
 
         let allow_anchor = allow_anchor_functions == ParseAnchorFunctions::Yes
-            && crate::pref!("layout.css.anchor-positioning.enabled", gecko = true);
+            && crate::pref!("layout.css.anchor-positioning.enabled");
         match input
             .try_parse(|i| NonNegativeLengthPercentage::parse_quirky(context, i, allow_quirks))
         {
@@ -1978,7 +1978,7 @@ impl MaxSize {
             .try_parse(|i| NonNegativeLengthPercentage::parse_quirky(context, i, allow_quirks))
         {
             Ok(length) => return Ok(GenericMaxSize::LengthPercentage(length)),
-            Err(e) if !crate::pref!("layout.css.anchor-positioning.enabled", gecko = true) => {
+            Err(e) if !crate::pref!("layout.css.anchor-positioning.enabled") => {
                 return Err(e.into())
             },
             Err(_) => (),
@@ -2019,7 +2019,7 @@ impl Margin {
         }
         match input.try_parse(|i| i.expect_ident_matching("auto")) {
             Ok(_) => return Ok(Self::Auto),
-            Err(e) if !crate::pref!("layout.css.anchor-positioning.enabled", gecko = true) => {
+            Err(e) if !crate::pref!("layout.css.anchor-positioning.enabled") => {
                 return Err(e.into())
             },
             Err(_) => (),
