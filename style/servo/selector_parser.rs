@@ -30,48 +30,74 @@ use style_traits::{ParseError, StyleParseErrorKind};
 /// The `<pt-name-selector>` argument of a named view transition pseudo-element
 /// (`::view-transition-group()` and friends): either `*` or a view transition name.
 ///
-/// Servo's [`PseudoElement`] is `Copy` and is used as such throughout layout, so the name is
-/// kept as a handle into a process-wide table of interned names rather than as an `Atom`.
-/// The table only ever grows, by one entry for each distinct name that appears in a selector
-/// or in a captured `view-transition-name`.
+/// Servo's [`PseudoElement`] is `Copy`, is used as such throughout layout, and is in every
+/// `ComputedValues`, whose size an `Atom` in here would add to. So this is not the name but
+/// a 56 bit hash of it, which is all that matching needs: two names are taken to be the same
+/// when their hashes are. Nothing is kept for a name that way, however many names a page
+/// comes up with.
+///
+/// Serializing a selector needs the name itself, which comes from [`PT_NAMES`].
 ///
 /// <https://drafts.csswg.org/css-view-transitions-1/#typedef-pt-name-selector>
-#[derive(Clone, Copy, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToShmem)]
-pub struct PtName(u32);
+#[derive(Clone, Copy, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
+pub struct PtName([u8; 7]);
 
-static PT_NAMES: std::sync::LazyLock<std::sync::RwLock<(Vec<Atom>, FxHashMap<Atom, u32>)>> =
+impl to_shmem::ToShmem for PtName {
+    fn to_shmem(&self, _builder: &mut to_shmem::SharedMemoryBuilder) -> to_shmem::Result<Self> {
+        Ok(std::mem::ManuallyDrop::new(*self))
+    }
+}
+
+/// The most names that [`PT_NAMES`] holds.
+const MAX_PT_NAMES: usize = 4096;
+
+/// The names of the most recent [`PtName`]s, for serializing selectors. The table is
+/// emptied when it is full, and a [`PtName`] whose name is no longer here serializes as an
+/// identifier made from its hash.
+static PT_NAMES: std::sync::LazyLock<std::sync::Mutex<FxHashMap<[u8; 7], Atom>>> =
     std::sync::LazyLock::new(Default::default);
 
 impl PtName {
     /// The universal selector, `*`. This matches every name, and is never the name of an
     /// actual pseudo-element.
-    pub const UNIVERSAL: Self = Self(0);
+    pub const UNIVERSAL: Self = Self([0; 7]);
 
-    /// The handle for the given view transition name.
+    /// The argument for the given view transition name.
     pub fn from_atom(name: &Atom) -> Self {
-        if let Some(index) = PT_NAMES.read().unwrap().1.get(name) {
-            return Self(*index);
+        use std::hash::{Hash, Hasher};
+        // A hasher that gives the same hash for the same name every time, in this process.
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (**name).hash(&mut hasher);
+        let hash = hasher.finish().to_le_bytes();
+        let mut key = [0; 7];
+        key.copy_from_slice(&hash[..7]);
+        if key == Self::UNIVERSAL.0 {
+            key[0] = 1;
         }
-        let mut names = PT_NAMES.write().unwrap();
-        if let Some(index) = names.1.get(name) {
-            return Self(*index);
+
+        let mut names = PT_NAMES.lock().unwrap();
+        if !names.contains_key(&key) {
+            if names.len() >= MAX_PT_NAMES {
+                names.clear();
+            }
+            names.insert(key, name.clone());
         }
-        names.0.push(name.clone());
-        let index = names.0.len() as u32;
-        names.1.insert(name.clone(), index);
-        Self(index)
+        Self(key)
     }
 
     /// Whether this is the universal selector, `*`.
     #[inline]
     pub fn is_universal(&self) -> bool {
-        self.0 == 0
+        *self == Self::UNIVERSAL
     }
 
-    /// The view transition name, or `None` for the universal selector.
+    /// The view transition name, if it is still known. This is `None` for the universal
+    /// selector.
     pub fn to_atom(&self) -> Option<Atom> {
-        let index = self.0.checked_sub(1)?;
-        PT_NAMES.read().unwrap().0.get(index as usize).cloned()
+        if self.is_universal() {
+            return None;
+        }
+        PT_NAMES.lock().unwrap().get(&self.0).cloned()
     }
 
     /// Whether a selector with this argument matches a pseudo-element with the given name.
@@ -94,14 +120,22 @@ impl ToCss for PtName {
     where
         W: fmt::Write,
     {
+        if self.is_universal() {
+            return dest.write_char('*');
+        }
         match self.to_atom() {
             Some(name) => serialize_identifier(&name, dest),
-            None => dest.write_char('*'),
+            None => {
+                dest.write_str("-servo-pt-name-")?;
+                self.0
+                    .iter()
+                    .try_for_each(|byte| write!(dest, "{byte:02x}"))
+            },
         }
     }
 }
 
-// The handle is only meaningful in the process that made it, so it crosses process
+// The hash is only meaningful in the process that made it, so it crosses process
 // boundaries as the name itself.
 impl serde::Serialize for PtName {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
