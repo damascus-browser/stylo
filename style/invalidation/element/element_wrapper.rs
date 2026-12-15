@@ -6,9 +6,7 @@
 //! against a past state of the element.
 
 use crate::dom::TElement;
-use crate::selector_parser::{
-    AttrValue, NonTSPseudoClass, PseudoElement, SelectorImpl, Snapshot, SnapshotMap,
-};
+use crate::selector_parser::{AttrValue, NonTSPseudoClass, SelectorImpl, Snapshot, SnapshotMap};
 use crate::values::AtomIdent;
 use crate::{CaseSensitivityExt, LocalName, Namespace, WeakAtom};
 use dom::ElementState;
@@ -301,7 +299,7 @@ where
 
     fn match_pseudo_element(
         &self,
-        pseudo_element: &PseudoElement,
+        pseudo_element: &<Self::Impl as selectors::SelectorImpl>::PseudoElement,
         context: &mut MatchingContext<Self::Impl>,
     ) -> bool {
         self.element.match_pseudo_element(pseudo_element, context)

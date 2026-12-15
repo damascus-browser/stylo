@@ -1347,7 +1347,9 @@ impl Stylist {
         rule_inclusion: RuleInclusion,
         originating_element_style: &ComputedValues,
         is_probe: bool,
-        matching_fn: Option<&dyn Fn(&PseudoElement) -> bool>,
+        matching_fn: Option<
+            &dyn Fn(&<SelectorImpl as selectors::SelectorImpl>::PseudoElement) -> bool,
+        >,
     ) -> Option<Arc<ComputedValues>>
     where
         E: TElement,
@@ -1575,7 +1577,9 @@ impl Stylist {
         pseudo: &PseudoElement,
         is_probe: bool,
         rule_inclusion: RuleInclusion,
-        matching_fn: Option<&dyn Fn(&PseudoElement) -> bool>,
+        matching_fn: Option<
+            &dyn Fn(&<SelectorImpl as selectors::SelectorImpl>::PseudoElement) -> bool,
+        >,
     ) -> Option<CascadeInputs>
     where
         E: TElement,
@@ -3985,7 +3989,11 @@ impl CascadeData {
         for selector in selectors.slice() {
             self.num_selectors += 1;
 
-            let pseudo_elements = selector.pseudo_elements();
+            let pseudo_elements: SmallVec<[&PseudoElement; 3]> = selector
+                .pseudo_elements()
+                .into_iter()
+                .map(std::borrow::Borrow::borrow)
+                .collect();
             let inner_pseudo_element = pseudo_elements.first();
             if let Some(pseudo) = inner_pseudo_element {
                 if pseudo.is_precomputed() {

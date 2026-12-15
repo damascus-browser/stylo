@@ -36,7 +36,8 @@ use style_traits::{ParseError, StyleParseErrorKind};
 /// when their hashes are. Nothing is kept for a name that way, however many names a page
 /// comes up with.
 ///
-/// Serializing a selector needs the name itself, which comes from [`PT_NAMES`].
+/// The name itself cannot be had from this. A selector keeps it next to the pseudo-element,
+/// for as long as the selector lives: see [`SelectorPseudoElement`].
 ///
 /// <https://drafts.csswg.org/css-view-transitions-1/#typedef-pt-name-selector>
 #[derive(Clone, Copy, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
@@ -48,13 +49,9 @@ impl to_shmem::ToShmem for PtName {
     }
 }
 
-/// The most names that [`PT_NAMES`] holds.
-const MAX_PT_NAMES: usize = 4096;
-
-/// The names of the most recent [`PtName`]s, for serializing selectors. The table is
-/// emptied when it is full, and a [`PtName`] whose name is no longer here serializes as an
-/// identifier made from its hash.
-static PT_NAMES: std::sync::LazyLock<std::sync::Mutex<FxHashMap<[u8; 7], Atom>>> =
+/// The key of the hash of [`PtName`]s, which is random and made once per process, so that
+/// names with the same hash cannot be searched for ahead of time.
+static PT_NAME_HASHER: std::sync::LazyLock<std::collections::hash_map::RandomState> =
     std::sync::LazyLock::new(Default::default);
 
 impl PtName {
@@ -64,23 +61,12 @@ impl PtName {
 
     /// The argument for the given view transition name.
     pub fn from_atom(name: &Atom) -> Self {
-        use std::hash::{Hash, Hasher};
-        // A hasher that gives the same hash for the same name every time, in this process.
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (**name).hash(&mut hasher);
-        let hash = hasher.finish().to_le_bytes();
+        use std::hash::BuildHasher;
+        let hash = PT_NAME_HASHER.hash_one(&**name).to_le_bytes();
         let mut key = [0; 7];
         key.copy_from_slice(&hash[..7]);
         if key == Self::UNIVERSAL.0 {
             key[0] = 1;
-        }
-
-        let mut names = PT_NAMES.lock().unwrap();
-        if !names.contains_key(&key) {
-            if names.len() >= MAX_PT_NAMES {
-                names.clear();
-            }
-            names.insert(key, name.clone());
         }
         Self(key)
     }
@@ -91,30 +77,26 @@ impl PtName {
         *self == Self::UNIVERSAL
     }
 
-    /// The view transition name, if it is still known. This is `None` for the universal
-    /// selector.
-    pub fn to_atom(&self) -> Option<Atom> {
-        if self.is_universal() {
-            return None;
-        }
-        PT_NAMES.lock().unwrap().get(&self.0).cloned()
-    }
-
     /// Whether a selector with this argument matches a pseudo-element with the given name.
     #[inline]
     pub fn matches(&self, name: &PtName) -> bool {
         self.is_universal() || self == name
     }
 
-    fn parse(parser: &mut CssParser) -> Result<Self, ParseError> {
+    /// Parses a `<pt-name-selector>`, into the argument and the name it was made from, if
+    /// it is not the universal selector.
+    fn parse(parser: &mut CssParser) -> Result<(Self, Option<Atom>), ParseError> {
         if parser.try_parse(|i| i.expect_delim('*')).is_ok() {
-            return Ok(Self::UNIVERSAL);
+            return Ok((Self::UNIVERSAL, None));
         }
         let ident = crate::values::CustomIdent::parse(parser, &["none"])?;
-        Ok(Self::from_atom(&ident.0))
+        Ok((Self::from_atom(&ident.0), Some(ident.0)))
     }
 }
 
+/// This is how a pseudo-element that is not part of a selector serializes, which nothing in
+/// CSSOM does: the name is not known here, so it is not `<pt-name-selector>` syntax that
+/// could be parsed again as another name.
 impl ToCss for PtName {
     fn to_css<W>(&self, dest: &mut W) -> fmt::Result
     where
@@ -123,36 +105,84 @@ impl ToCss for PtName {
         if self.is_universal() {
             return dest.write_char('*');
         }
-        match self.to_atom() {
-            Some(name) => serialize_identifier(&name, dest),
-            None => {
-                dest.write_str("-servo-pt-name-")?;
-                self.0
-                    .iter()
-                    .try_for_each(|byte| write!(dest, "{byte:02x}"))
-            },
-        }
+        dest.write_str("<name ")?;
+        self.0
+            .iter()
+            .try_for_each(|byte| write!(dest, "{byte:02x}"))?;
+        dest.write_char('>')
     }
 }
 
-// The hash is only meaningful in the process that made it, so it crosses process
-// boundaries as the name itself.
+// The hash as it is: its key is this process's, so this is only meaningful within the
+// process, and a name from another one matches nothing here, rather than more than it
+// should.
 impl serde::Serialize for PtName {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.to_atom()
-            .as_ref()
-            .map(|name| &**name)
-            .serialize(serializer)
+        self.0.serialize(serializer)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for PtName {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let name = Option::<String>::deserialize(deserializer)?;
-        Ok(match name {
-            Some(name) => Self::from_atom(&Atom::from(name)),
-            None => Self::UNIVERSAL,
-        })
+        <[u8; 7]>::deserialize(deserializer).map(Self)
+    }
+}
+
+/// The pseudo-element of a selector: a [`PseudoElement`], and for the named view transition
+/// pseudo-elements the name that the selector was written with, which the pseudo-element
+/// itself only has a hash of. The selector owns the name, so it serializes the way it was
+/// written for as long as it exists, and nothing is kept for it afterwards.
+///
+/// This dereferences to the [`PseudoElement`], which is what everything other than
+/// serialization wants.
+#[derive(Clone, Debug, Eq, MallocSizeOf, PartialEq, ToShmem)]
+pub struct SelectorPseudoElement {
+    pseudo: PseudoElement,
+    name: Option<Atom>,
+}
+
+impl Deref for SelectorPseudoElement {
+    type Target = PseudoElement;
+
+    #[inline]
+    fn deref(&self) -> &PseudoElement {
+        &self.pseudo
+    }
+}
+
+impl std::borrow::Borrow<PseudoElement> for SelectorPseudoElement {
+    #[inline]
+    fn borrow(&self) -> &PseudoElement {
+        &self.pseudo
+    }
+}
+
+impl From<PseudoElement> for SelectorPseudoElement {
+    /// The selector for a pseudo-element without a name. A named view transition
+    /// pseudo-element gets its selector from the parser.
+    #[inline]
+    fn from(pseudo: PseudoElement) -> Self {
+        Self { pseudo, name: None }
+    }
+}
+
+impl ToCss for SelectorPseudoElement {
+    fn to_css<W>(&self, dest: &mut W) -> fmt::Result
+    where
+        W: fmt::Write,
+    {
+        let Some(name) = &self.name else {
+            return self.pseudo.to_css(dest);
+        };
+        dest.write_str(match self.pseudo {
+            PseudoElement::ViewTransitionGroup(..) => "::view-transition-group(",
+            PseudoElement::ViewTransitionImagePair(..) => "::view-transition-image-pair(",
+            PseudoElement::ViewTransitionOld(..) => "::view-transition-old(",
+            PseudoElement::ViewTransitionNew(..) => "::view-transition-new(",
+            _ => return self.pseudo.to_css(dest),
+        })?;
+        serialize_identifier(name, dest)?;
+        dest.write_char(')')
     }
 }
 
@@ -269,9 +299,9 @@ impl ToCss for PseudoElement {
     }
 }
 
-impl ::selectors::parser::PseudoElement for PseudoElement {
+impl ::selectors::parser::PseudoElement for SelectorPseudoElement {
     fn parses_as_element_backed(&self) -> bool {
-        matches!(self, Self::DetailsContent)
+        self.pseudo.parses_as_element_backed()
     }
 
     fn accepts_state_pseudo_classes(&self) -> bool {
@@ -567,11 +597,17 @@ impl PseudoElement {
         self.is_selection() || self.is_highlight() || self.is_target_text()
     }
 
+    /// Whether this pseudo-element parses as an element-backed one, see
+    /// [`selectors::parser::PseudoElement::parses_as_element_backed`].
+    #[inline]
+    fn parses_as_element_backed(&self) -> bool {
+        matches!(self, Self::DetailsContent)
+    }
+
     /// Whether this pseudo-element is "element-backed", which means that it inherits from its regular
     /// flat tree parent, which might not be the originating element.
     #[inline]
     pub fn is_element_backed(&self) -> bool {
-        use selectors::parser::PseudoElement;
         self.parses_as_element_backed()
             || matches!(
                 self,
@@ -803,7 +839,7 @@ pub struct ExtraMatchingData<'a> {
 }
 
 impl ::selectors::SelectorImpl for SelectorImpl {
-    type PseudoElement = PseudoElement;
+    type PseudoElement = SelectorPseudoElement;
     type NonTSPseudoClass = NonTSPseudoClass;
 
     type ExtraMatchingData<'a> = ExtraMatchingData<'a>;
@@ -936,7 +972,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
         Ok(pseudo_class)
     }
 
-    fn parse_pseudo_element(&self, name: &str) -> Result<PseudoElement, ParseError> {
+    fn parse_pseudo_element(&self, name: &str) -> Result<SelectorPseudoElement, ParseError> {
         use self::PseudoElement::*;
         let pseudo_element = match_ignore_ascii_case! { &name,
             "before" => Before,
@@ -1008,14 +1044,14 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
 
         };
 
-        Ok(pseudo_element)
+        Ok(pseudo_element.into())
     }
 
     fn parse_functional_pseudo_element(
         &self,
         name: &str,
         parser: &mut CssParser<'i>,
-    ) -> Result<PseudoElement, ParseError> {
+    ) -> Result<SelectorPseudoElement, ParseError> {
         if crate::pref!("layout.css.view-transitions.enabled") {
             let constructor: Option<fn(PtName) -> PseudoElement> = match_ignore_ascii_case! { &name,
                 "view-transition-group" => Some(PseudoElement::ViewTransitionGroup),
@@ -1025,7 +1061,11 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
                 _ => None,
             };
             if let Some(constructor) = constructor {
-                return Ok(constructor(PtName::parse(parser)?));
+                let (argument, name) = PtName::parse(parser)?;
+                return Ok(SelectorPseudoElement {
+                    pseudo: constructor(argument),
+                    name,
+                });
             }
         }
         Err(ParseError::custom(
