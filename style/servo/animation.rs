@@ -1092,6 +1092,10 @@ impl Animation {
             if let (Some(old_sample), Some(state)) = (old_sample, self.progress_timeline.as_mut()) {
                 state.sample = old_sample;
             }
+            // The kept sample was taken for the old timeline and attachment range. The
+            // embedder relies on this flag to know that the animation has to be sampled
+            // again before the end of the current rendering update.
+            self.is_new = true;
             return;
         }
 
