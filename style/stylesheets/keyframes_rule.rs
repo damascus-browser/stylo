@@ -181,7 +181,11 @@ impl KeyframeSelector {
         }
 
         // We parse the the extension of keyframe selector for scroll-driven animation.
-        if !crate::pref!("layout.css.scroll-driven-animations.enabled") {
+        //
+        // Servo's animations do not use the keyframes that are attached to a named
+        // timeline range yet (see `KeyframesAnimation::steps_with_range_name`), so such
+        // selectors are invalid there instead of being accepted without any effect.
+        if cfg!(feature = "servo") || !crate::pref!("layout.css.scroll-driven-animations.enabled") {
             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
         }
 
