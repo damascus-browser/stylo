@@ -192,7 +192,17 @@ impl IntermediateComputedKeyframe {
     ) {
         // Each keyframe declaration may optionally specify a timing function, falling
         // back to the one defined global for the animation.
-        let guard = &context.guards.author;
+        //
+        // The keyframes may be in a stylesheet of any origin, and the stylesheets of the
+        // user agent and user origins are not behind the same lock as the author ones.
+        let guard = match step.value {
+            KeyframesStepValue::Declarations { ref block }
+                if !block.is_readable_with(context.guards.author) =>
+            {
+                &context.guards.ua_or_user
+            },
+            _ => &context.guards.author,
+        };
         if let Some(timing_function) = step.get_animation_timing_function(&guard) {
             self.timing_function = Some(timing_function.to_computed_value_without_context());
         }

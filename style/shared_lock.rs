@@ -140,6 +140,11 @@ impl<T> Locked<T> {
         ptr::eq(self.shared_lock.ptr(), ptr)
     }
 
+    /// Whether the given guard is one that [`Self::read_with`] accepts for this data.
+    pub fn is_readable_with(&self, guard: &SharedRwLockReadGuard) -> bool {
+        self.is_read_only_lock() || self.same_lock_as(guard.ptr())
+    }
+
     /// Access the data for reading.
     pub fn read_with<'a>(&'a self, guard: &'a SharedRwLockReadGuard) -> &'a T {
         assert!(

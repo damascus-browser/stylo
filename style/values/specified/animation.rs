@@ -695,6 +695,21 @@ impl ViewTransitionNameKeyword {
     pub fn none() -> Self {
         Self(AtomIdent::new(atom!("none")))
     }
+
+    /// Whether this is the `none` value.
+    #[inline]
+    pub fn is_none(&self) -> bool {
+        self.0.0 == atom!("none")
+    }
+
+    /// The view transition name, or `None` for the `none` value.
+    #[inline]
+    pub fn name(&self) -> Option<&Atom> {
+        if self.is_none() {
+            return None;
+        }
+        Some(&self.0.0)
+    }
 }
 
 impl IsTreeScoped for ViewTransitionNameKeyword {
@@ -711,6 +726,10 @@ impl Parse for ViewTransitionNameKeyword {
         }
 
         if ident.eq_ignore_ascii_case("match-element") {
+            // Servo does not generate names for `match-element`, so it does not parse there.
+            if cfg!(feature = "servo") {
+                return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+            }
             return Ok(Self(AtomIdent::new(atom!("match-element"))));
         }
 

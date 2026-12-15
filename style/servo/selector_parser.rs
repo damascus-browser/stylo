@@ -24,9 +24,103 @@ use dom::{DocumentState, ElementState};
 use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
 use selectors::parser::SelectorParseErrorKind;
 use std::fmt;
-use std::mem;
 use std::ops::{Deref, DerefMut};
 use style_traits::{ParseError, StyleParseErrorKind};
+
+/// The `<pt-name-selector>` argument of a named view transition pseudo-element
+/// (`::view-transition-group()` and friends): either `*` or a view transition name.
+///
+/// Servo's [`PseudoElement`] is `Copy` and is used as such throughout layout, so the name is
+/// kept as a handle into a process-wide table of interned names rather than as an `Atom`.
+/// The table only ever grows, by one entry for each distinct name that appears in a selector
+/// or in a captured `view-transition-name`.
+///
+/// <https://drafts.csswg.org/css-view-transitions-1/#typedef-pt-name-selector>
+#[derive(Clone, Copy, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToShmem)]
+pub struct PtName(u32);
+
+static PT_NAMES: std::sync::LazyLock<std::sync::RwLock<(Vec<Atom>, FxHashMap<Atom, u32>)>> =
+    std::sync::LazyLock::new(Default::default);
+
+impl PtName {
+    /// The universal selector, `*`. This matches every name, and is never the name of an
+    /// actual pseudo-element.
+    pub const UNIVERSAL: Self = Self(0);
+
+    /// The handle for the given view transition name.
+    pub fn from_atom(name: &Atom) -> Self {
+        if let Some(index) = PT_NAMES.read().unwrap().1.get(name) {
+            return Self(*index);
+        }
+        let mut names = PT_NAMES.write().unwrap();
+        if let Some(index) = names.1.get(name) {
+            return Self(*index);
+        }
+        names.0.push(name.clone());
+        let index = names.0.len() as u32;
+        names.1.insert(name.clone(), index);
+        Self(index)
+    }
+
+    /// Whether this is the universal selector, `*`.
+    #[inline]
+    pub fn is_universal(&self) -> bool {
+        self.0 == 0
+    }
+
+    /// The view transition name, or `None` for the universal selector.
+    pub fn to_atom(&self) -> Option<Atom> {
+        let index = self.0.checked_sub(1)?;
+        PT_NAMES.read().unwrap().0.get(index as usize).cloned()
+    }
+
+    /// Whether a selector with this argument matches a pseudo-element with the given name.
+    #[inline]
+    pub fn matches(&self, name: &PtName) -> bool {
+        self.is_universal() || self == name
+    }
+
+    fn parse(parser: &mut CssParser) -> Result<Self, ParseError> {
+        if parser.try_parse(|i| i.expect_delim('*')).is_ok() {
+            return Ok(Self::UNIVERSAL);
+        }
+        let ident = crate::values::CustomIdent::parse(parser, &["none"])?;
+        Ok(Self::from_atom(&ident.0))
+    }
+}
+
+impl ToCss for PtName {
+    fn to_css<W>(&self, dest: &mut W) -> fmt::Result
+    where
+        W: fmt::Write,
+    {
+        match self.to_atom() {
+            Some(name) => serialize_identifier(&name, dest),
+            None => dest.write_char('*'),
+        }
+    }
+}
+
+// The handle is only meaningful in the process that made it, so it crosses process
+// boundaries as the name itself.
+impl serde::Serialize for PtName {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_atom()
+            .as_ref()
+            .map(|name| &**name)
+            .serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PtName {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = Option::<String>::deserialize(deserializer)?;
+        Ok(match name {
+            Some(name) => Self::from_atom(&Atom::from(name)),
+            None => Self::UNIVERSAL,
+        })
+    }
+}
 
 /// A pseudo-element, both public and private.
 ///
@@ -50,6 +144,16 @@ pub enum PseudoElement {
     Backdrop,
     DetailsContent,
     Marker,
+
+    // The view transition pseudo-element tree. These are implemented pseudos too: they are
+    // backed by elements that script keeps in a UA shadow tree of the root element while a
+    // view transition is active.
+    // <https://drafts.csswg.org/css-view-transitions-1/#pseudo>
+    ViewTransition,
+    ViewTransitionGroup(PtName),
+    ViewTransitionImagePair(PtName),
+    ViewTransitionOld(PtName),
+    ViewTransitionNew(PtName),
 
     // Implemented pseudos. These pseudo elements are representing the
     // elements within an UA shadow DOM, and matching the elements with
@@ -77,7 +181,7 @@ pub enum PseudoElement {
 }
 
 /// The count of all pseudo-elements.
-pub const PSEUDO_COUNT: usize = PseudoElement::ServoTableWrapper as usize + 1;
+pub const PSEUDO_COUNT: usize = PseudoElement::ServoTableWrapper.index() + 1;
 
 impl ToCss for PseudoElement {
     fn to_css<W>(&self, dest: &mut W) -> fmt::Result
@@ -85,7 +189,24 @@ impl ToCss for PseudoElement {
         W: fmt::Write,
     {
         use self::PseudoElement::*;
+        let function = match *self {
+            ViewTransitionGroup(ref name) => Some(("::view-transition-group(", name)),
+            ViewTransitionImagePair(ref name) => Some(("::view-transition-image-pair(", name)),
+            ViewTransitionOld(ref name) => Some(("::view-transition-old(", name)),
+            ViewTransitionNew(ref name) => Some(("::view-transition-new(", name)),
+            _ => None,
+        };
+        if let Some((function, name)) = function {
+            dest.write_str(function)?;
+            name.to_css(dest)?;
+            return dest.write_char(')');
+        }
         dest.write_str(match *self {
+            ViewTransition => "::view-transition",
+            ViewTransitionGroup(..) |
+            ViewTransitionImagePair(..) |
+            ViewTransitionOld(..) |
+            ViewTransitionNew(..) => unreachable!(),
             After => "::after",
             Before => "::before",
             Selection => "::selection",
@@ -118,6 +239,27 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
     fn parses_as_element_backed(&self) -> bool {
         matches!(self, Self::DetailsContent)
     }
+
+    fn accepts_state_pseudo_classes(&self) -> bool {
+        // `:only-child` is allowed after the pseudo-elements that are descendants of a
+        // pseudo-element root.
+        // <https://drafts.csswg.org/css-view-transitions-1/#pseudo-root>
+        self.is_in_pseudo_element_tree()
+    }
+
+    fn specificity_count(&self) -> u32 {
+        // A named view transition pseudo-element selector with a `*` argument has zero
+        // specificity.
+        // <https://drafts.csswg.org/css-view-transitions-1/#named-view-transition-pseudo>
+        match self.view_transition_name() {
+            Some(name) if name.is_universal() => 0,
+            _ => 1,
+        }
+    }
+
+    fn is_in_pseudo_element_tree(&self) -> bool {
+        self.is_named_view_transition()
+    }
 }
 
 /// The number of eager pseudo-elements. Keep this in sync with cascade_type.
@@ -128,13 +270,53 @@ impl PseudoElement {
     #[inline]
     pub fn eager_index(&self) -> usize {
         debug_assert!(self.is_eager());
-        self.clone() as usize
+        self.index()
     }
 
-    /// An index for this pseudo-element to be indexed in an enumerated array.
+    /// An index for this pseudo-element to be indexed in an enumerated array. Pseudo-elements
+    /// that only differ in their argument share an index.
     #[inline]
-    pub fn index(&self) -> usize {
-        self.clone() as usize
+    pub const fn index(&self) -> usize {
+        // SAFETY: `PseudoElement` is `repr(u8)`, so it starts with its `u8` discriminant.
+        // <https://doc.rust-lang.org/reference/items/enumerations.html#pointer-casting>
+        unsafe { *(self as *const Self as *const u8) as usize }
+    }
+
+    /// The `<pt-name-selector>` of a named view transition pseudo-element.
+    #[inline]
+    pub fn view_transition_name(&self) -> Option<&PtName> {
+        match self {
+            Self::ViewTransitionGroup(name) |
+            Self::ViewTransitionImagePair(name) |
+            Self::ViewTransitionOld(name) |
+            Self::ViewTransitionNew(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Whether this is one of the named view transition pseudo-elements.
+    #[inline]
+    pub fn is_named_view_transition(&self) -> bool {
+        self.view_transition_name().is_some()
+    }
+
+    /// Whether this is `::view-transition` or one of the named view transition
+    /// pseudo-elements.
+    #[inline]
+    pub fn is_view_transition(&self) -> bool {
+        matches!(self, Self::ViewTransition) || self.is_named_view_transition()
+    }
+
+    /// Whether this pseudo-element, as the pseudo-element an element implements, is matched by
+    /// the given pseudo-element of a selector.
+    #[inline]
+    pub fn matches(&self, selector: &PseudoElement) -> bool {
+        match (self.view_transition_name(), selector.view_transition_name()) {
+            (Some(name), Some(selector_name)) => {
+                self.index() == selector.index() && selector_name.matches(name)
+            },
+            _ => self == selector,
+        }
     }
 
     /// An array of `None`, one per pseudo-element.
@@ -146,8 +328,15 @@ impl PseudoElement {
     #[inline]
     pub fn from_eager_index(i: usize) -> Self {
         const _: () = assert!(EAGER_PSEUDO_COUNT <= (u8::MAX as usize));
-        assert!(i < EAGER_PSEUDO_COUNT);
-        let result: PseudoElement = unsafe { mem::transmute(i as u8) };
+        let result = match i {
+            0 => PseudoElement::After,
+            1 => PseudoElement::Before,
+            2 => PseudoElement::Selection,
+            3 => PseudoElement::FirstLetter,
+            4 => PseudoElement::FirstLine,
+            _ => panic!("Not an eager pseudo-element index: {i}"),
+        };
+        debug_assert_eq!(result.index(), i);
         debug_assert!(result.is_eager());
         result
     }
@@ -258,6 +447,11 @@ impl PseudoElement {
             | PseudoElement::Marker
             | PseudoElement::Placeholder
             | PseudoElement::DetailsContent
+            | PseudoElement::ViewTransition
+            | PseudoElement::ViewTransitionGroup(..)
+            | PseudoElement::ViewTransitionImagePair(..)
+            | PseudoElement::ViewTransitionOld(..)
+            | PseudoElement::ViewTransitionNew(..)
             | PseudoElement::SliderFill
             | PseudoElement::SliderThumb
             | PseudoElement::SliderTrack
@@ -322,7 +516,7 @@ impl PseudoElement {
     /// Whether this pseudo-element takes an argument.
     #[inline]
     pub fn has_argument(&self) -> bool {
-        false
+        self.is_named_view_transition()
     }
 
     /// Whether this pseudo-element is the ::target-text pseudo.
@@ -358,6 +552,7 @@ impl PseudoElement {
                     | Self::ServoTextControlInnerContainer
                     | Self::ServoTextControlInnerEditor,
             )
+            || self.is_view_transition()
     }
 }
 
@@ -719,6 +914,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "first-line" if crate::pref!("layout.css.first-line.enabled") => FirstLine,
             "marker" => Marker,
             "details-content" => DetailsContent,
+            "view-transition" if crate::pref!("layout.css.view-transitions.enabled") => ViewTransition,
             "color-swatch" => ColorSwatch,
             "placeholder" => Placeholder,
             "-servo-text-control-inner-container" => {
@@ -779,6 +975,28 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
         };
 
         Ok(pseudo_element)
+    }
+
+    fn parse_functional_pseudo_element(
+        &self,
+        name: &str,
+        parser: &mut CssParser<'i>,
+    ) -> Result<PseudoElement, ParseError> {
+        if crate::pref!("layout.css.view-transitions.enabled") {
+            let constructor: Option<fn(PtName) -> PseudoElement> = match_ignore_ascii_case! { &name,
+                "view-transition-group" => Some(PseudoElement::ViewTransitionGroup),
+                "view-transition-image-pair" => Some(PseudoElement::ViewTransitionImagePair),
+                "view-transition-old" => Some(PseudoElement::ViewTransitionOld),
+                "view-transition-new" => Some(PseudoElement::ViewTransitionNew),
+                _ => None,
+            };
+            if let Some(constructor) = constructor {
+                return Ok(constructor(PtName::parse(parser)?));
+            }
+        }
+        Err(ParseError::custom(
+            SelectorParseErrorKind::UnsupportedPseudoClassOrElement,
+        ))
     }
 
     fn default_namespace(&self) -> Option<Namespace> {
